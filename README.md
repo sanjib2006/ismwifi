@@ -62,3 +62,49 @@ ismwifi config
 # Uninstall service and binary
 ismwifi uninstall
 ```
+
+## NetworkManager dispatcher
+
+NetworkManager can log in when the `ISM-Campus-Wi-Fi` connection profile comes
+up and retry when its connectivity checks report a captive portal or limited
+access. This is an alternative to the user service. The hook tries the campus
+connection's DNS servers first and sends a desktop notification if `notify-send`
+is available.
+
+If you already run the user service, stop it with `ismwifi kill` before
+installing the hook.
+
+From a clone of this repository, with NetworkManager, `curl`, `dig` and
+`flock` installed:
+
+```sh
+sudo install -d -m 0700 /etc/ismwifi
+sudo test -e /etc/ismwifi/credentials ||
+    sudo install -m 0600 /dev/null /etc/ismwifi/credentials
+sudoedit /etc/ismwifi/credentials
+
+sudo install -m 0755 networkmanager/90-ismwifi /etc/NetworkManager/dispatcher.d/
+sudo install -m 0644 networkmanager/90-ismwifi-connectivity.conf /etc/NetworkManager/conf.d/
+sudo nmcli general reload conf
+```
+
+Enter your admission number on the first line of `/etc/ismwifi/credentials` and
+your portal password on the second line, both as plain text without quotes.
+Reconnect to campus Wi-Fi to trigger the hook. If your Wi-Fi profile was
+renamed, update `campus_profile` in the installed hook to match it.
+
+The connectivity configuration applies to NetworkManager as a whole. If
+you already have a working connectivity check, you can skip installing
+`90-ismwifi-connectivity.conf`. With connectivity checks disabled, the hook
+can still log in on connect.
+
+View logs with `journalctl -t ismwifi -f`. To remove the hook and the supplied
+connectivity configuration, run:
+
+```sh
+sudo rm -f /etc/NetworkManager/dispatcher.d/90-ismwifi \
+    /etc/NetworkManager/conf.d/90-ismwifi-connectivity.conf
+sudo nmcli general reload conf
+```
+
+Delete `/etc/ismwifi/credentials` as well if you no longer need the saved login.
