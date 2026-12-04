@@ -1,0 +1,109 @@
+#!/bin/sh
+# NetworkManager dispatcher hook for the IIT (ISM) NetAccess portal.
+
+campus_profile='ISM-Campus-Wi-Fi'
+host=netaccess.iitism.ac.in
+portal="https://$host:6082/?url="
+credentials=/etc/ismwifi/credentials
+
+log() {
+    logger -t ismwifi -- "$*"
+}
+
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+
+    for bus in /run/user/*/bus; do
+        [ -S "$bus" ] || continue
+        uid=${bus#/run/user/}
+        user=$(id -nu "${uid%/bus}" 2>/dev/null) || continue
+        runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+            notify-send -a ismwifi -h int:transient:1 -u "$1" \
+            'Campus Wi-Fi login' "$2" >/dev/null 2>&1 9>&- &
+    done
+}
+
+event=${2:-}
+case "$event" in
+    up)
+        [ "${CONNECTION_ID:-}" = "$campus_profile" ] || exit 0
+        iface=${1:-}
+        ;;
+    connectivity-change)
+        case "${CONNECTIVITY_STATE:-}" in
+            PORTAL|LIMITED) ;;
+            *) exit 0 ;;
+        esac
+
+        iface=
+        for device in $(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status |
+            awk -F: '$2 == "wifi" && $3 == "connected" { print $1 }'); do
+            profile=$(nmcli --escape no -g GENERAL.CONNECTION device show "$device")
+            if [ "$profile" = "$campus_profile" ]; then
+                iface=$device
+                break
+            fi
+        done
+        ;;
+    *) exit 0 ;;
+esac
+[ -n "$iface" ] || exit 0
+
+if [ ! -r "$credentials" ]; then
+    log "Missing credentials at $credentials"
+    exit 1
+fi
+{
+    IFS= read -r username
+    IFS= read -r password
+} < "$credentials"
+if [ -z "$username" ] || [ -z "$password" ]; then
+    log "Expected a username and password in $credentials"
+    exit 1
+fi
+
+# The connection and connectivity events can both request login.
+umask 077
+exec 9>/run/ismwifi-dispatcher.lock
+flock -n 9 || exit 0
+
+# Public DNS may not resolve this campus-only host. Ask the DNS servers
+# advertised on the campus connection first, then fall back to system DNS.
+set --
+for server in $(nmcli -g IP4.DNS device show "$iface" 2>/dev/null | tr "|" " "); do
+    address=$(dig +short +time=1 +tries=1 "@$server" "$host" A 2>/dev/null |
+        awk '/^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ { print; exit }')
+    if [ -n "$address" ]; then
+        set -- --resolve "$host:6082:$address"
+        break
+    fi
+done
+
+for attempt in 1 2 3 4 5; do
+    if page=$(printf '%s' "$password" | curl --disable --silent --show-error \
+        --noproxy '*' --interface "$iface" --max-time 5 "$@" \
+        --data-urlencode "username=$username" --data-urlencode 'password@-' "$portal"); then
+        case "$page" in
+            *'Access Granted'*|*'internet access granted'*)
+                log "Logged in (event: $event)"
+                notify normal 'Logged in to the campus network.'
+                nmcli networking connectivity check >/dev/null 2>&1 9>&- &
+                exit 0
+                ;;
+            *'Already Connected'*)
+                log "Already logged in (event: $event)"
+                exit 0
+                ;;
+            ?*)
+                log "Portal rejected login (event: $event)"
+                notify critical 'The portal rejected the login request.'
+                exit 1
+                ;;
+        esac
+    fi
+    [ "$attempt" -eq 5 ] || sleep 2
+done
+
+log "Could not reach the portal after $attempt attempts (event: $event)"
+notify critical 'Could not reach the login portal.'
+exit 1
